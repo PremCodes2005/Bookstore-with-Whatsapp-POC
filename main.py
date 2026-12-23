@@ -1,18 +1,12 @@
+import base64
 from collections import OrderedDict
 import hashlib
 import logging
-import re
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 
 from config import settings
-from qwen import (
-    answer_followup,
-    clear_session,
-    describe_image,
-    get_cached_image_reply,
-    normalize_sender,
-    save_cached_image_reply,
-)
+from graph import bookstore_graph, make_thread_id
+from qwen import get_cached_image_reply, normalize_sender, save_cached_image_reply
 from whatsapp import download_media, send_text_message, verify_webhook_signature
 
 logging.basicConfig(
@@ -21,29 +15,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Qwen-VL BookStore WhatsApp Explainer")
+app = FastAPI(title="Qwen-VL BookStore WhatsApp Explainer (LangGraph)")
 
 # Bounded in-memory caches for message ID and image SHA-256 deduplication (images only)
 _PROCESSED_IDS: OrderedDict[str, None] = OrderedDict()
 _PROCESSED_SHA256: OrderedDict[str, str] = OrderedDict()
 _MAX_CACHE_SIZE = 1000
-_RESET_COMMANDS = {"reset", "clear"}
-_CLOSING_RE = re.compile(
-    r"^(?:(?:ok(?:ay)?|alright|great|cool|perfect|fine|sure|yep|yeah)\s+)*"
-    r"(?:thank\s*you(?:\s+(?:so\s+much|very\s+much))?|thanks(?:\s+a\s+lot)?|thx|ty|"
-    r"got\s+it|understood|done|all\s+good|no\s+more\s+questions|that'?s\s+(?:all|it)|"
-    r"good\s*bye|bye(?:\s+bye)?|see\s+you)$",
-    re.IGNORECASE,
-)
-
-
-def is_closing_message(text: str) -> bool:
-    """Detect short, natural closing/ending messages (case-insensitive, punctuation-tolerant)."""
-    cleaned = re.sub(r"[^a-zA-Z0-9\s']", " ", text).strip()
-    cleaned = re.sub(r"\s+", " ", cleaned)
-    if not cleaned or len(cleaned) > 40:
-        return False
-    return bool(_CLOSING_RE.match(cleaned))
 
 
 def _is_duplicate_id(message_id: str) -> bool:
@@ -69,20 +46,40 @@ async def _safe_send(sender: str, text: str) -> None:
         logger.error("Failed sending WhatsApp reply to %s: %s", sender, exc)
 
 
+async def _seed_cached_context(thread_id: str, sender: str, caption: str | None, reply: str) -> None:
+    """Record a cached image reply into the sender's checkpoint so follow-up texts still work."""
+    state = bookstore_graph._checkpointer.load(thread_id)
+    messages = list(state.get("messages") or [])
+    messages.append({"role": "user", "content": caption or "[Sent error screenshot]"})
+    messages.append({"role": "assistant", "content": reply})
+    state.update(
+        {
+            "thread_id": thread_id,
+            "sender_id": sender,
+            "active_error_context": {"extracted_text": reply, "book_id": None, "diagnostics": None},
+            "is_closed": False,
+            "messages": messages[-8:],
+        }
+    )
+    bookstore_graph._checkpointer.save(thread_id, state)
+
+
 async def _process_image_message(
     sender: str,
     media_id: str,
     caption: str | None,
     payload_sha256: str | None = None,
 ) -> None:
-    """Download image from WhatsApp, deduplicate by persistent SQLite SHA-256 cache, explain, and reply."""
+    """Download image, dedup by persistent SHA-256 cache, invoke LangGraph, and reply."""
     norm_sender = normalize_sender(sender)
+    thread_id = make_thread_id(norm_sender)
     try:
         cached = _PROCESSED_SHA256.get(payload_sha256) if payload_sha256 else None
         if not cached and payload_sha256:
             cached = get_cached_image_reply(payload_sha256)
         if cached:
-            logger.info("[CACHE HIT] sender=%s sha256=%s", norm_sender, payload_sha256[:12])
+            logger.info("[CACHE HIT - EXACT] thread_id=%s sender=%s sha256=%s", thread_id, norm_sender, payload_sha256[:12])
+            await _seed_cached_context(thread_id, norm_sender, caption, cached)
             await _safe_send(norm_sender, cached)
             return
 
@@ -91,15 +88,27 @@ async def _process_image_message(
 
         cached = _PROCESSED_SHA256.get(digest) or get_cached_image_reply(digest)
         if cached:
-            logger.info("[CACHE HIT] sender=%s sha256=%s", norm_sender, digest[:12])
+            logger.info("[CACHE HIT - EXACT] thread_id=%s sender=%s sha256=%s", thread_id, norm_sender, digest[:12])
+            await _seed_cached_context(thread_id, norm_sender, caption, cached)
             await _safe_send(norm_sender, cached)
             return
 
-        explanation = await describe_image(image_bytes, mime_type, caption, sender=norm_sender)
-        _record_sha256(digest, explanation)
-        save_cached_image_reply(digest, explanation)
-        await _safe_send(norm_sender, explanation)
-        logger.info("Replied to %s with short BookStore explanation.", norm_sender)
+        data_uri = f"data:{mime_type};base64,{base64.b64encode(image_bytes).decode('utf-8')}"
+        result = await bookstore_graph.ainvoke(
+            {
+                "thread_id": thread_id,
+                "sender_id": norm_sender,
+                "message_type": "image",
+                "incoming_text": caption,
+                "image_bytes_or_path": data_uri,
+                "mime_type": mime_type,
+            },
+            config={"configurable": {"thread_id": thread_id}},
+        )
+        reply = result["reply"]
+        _record_sha256(digest, reply)
+        save_cached_image_reply(digest, reply)
+        await _safe_send(norm_sender, reply)
     except Exception as exc:
         logger.exception("Failed processing image %s from %s: %s", media_id, norm_sender, exc)
         await _safe_send(
@@ -109,26 +118,23 @@ async def _process_image_message(
 
 
 async def _process_text_message(sender: str, text: str) -> None:
-    """Handle reset/closing commands or answer a follow-up question using persisted per-sender session memory."""
+    """Invoke LangGraph for follow-up questions, closing messages, or no-context prompts."""
     norm_sender = normalize_sender(sender)
+    thread_id = make_thread_id(norm_sender)
     try:
-        if text.strip().lower() in _RESET_COMMANDS:
-            clear_session(norm_sender)
-            logger.info("[SESSION] sender=%s cleared=True type=text", norm_sender)
-            await _safe_send(norm_sender, "Session cleared. Send a new error screenshot whenever you're ready.")
-            return
-
-        if is_closing_message(text):
-            clear_session(norm_sender)
-            logger.info("[SESSION] sender=%s closed=True type=text", norm_sender)
-            await _safe_send(norm_sender, "You're welcome! Send another screenshot anytime if you need help.")
-            return
-
-        reply = await answer_followup(norm_sender, text)
-        await _safe_send(norm_sender, reply)
-        logger.info("Replied to %s follow-up question.", norm_sender)
+        result = await bookstore_graph.ainvoke(
+            {
+                "thread_id": thread_id,
+                "sender_id": norm_sender,
+                "message_type": "text",
+                "incoming_text": text,
+                "image_bytes_or_path": None,
+            },
+            config={"configurable": {"thread_id": thread_id}},
+        )
+        await _safe_send(norm_sender, result["reply"])
     except Exception as exc:
-        logger.exception("Failed processing text follow-up from %s: %s", norm_sender, exc)
+        logger.exception("Failed processing text from %s: %s", norm_sender, exc)
         await _safe_send(
             norm_sender,
             "Sorry, I could not answer your question right now. Please try again.",

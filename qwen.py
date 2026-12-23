@@ -55,6 +55,48 @@ def _init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS error_cache (
+                error_key TEXT PRIMARY KEY,
+                reply TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+def normalize_error_key(text: str) -> str:
+    """Build a canonical key from an Error: line so different camera angles match."""
+    if not text:
+        return ""
+    match = re.search(r"(?im)^Error:\s*(.+)$", text)
+    raw = match.group(1) if match else text.splitlines()[0]
+    cleaned = re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+    return cleaned[:120]
+
+
+def get_cached_error_reply(error_key: str) -> str | None:
+    if not error_key:
+        return None
+    with _DB_LOCK, sqlite3.connect(SESSION_DB_PATH) as conn:
+        row = conn.execute("SELECT reply FROM error_cache WHERE error_key = ?", (error_key,)).fetchone()
+        return row[0] if row else None
+
+
+def save_cached_error_reply(error_key: str, reply: str) -> None:
+    if not error_key or not reply:
+        return
+    with _DB_LOCK, sqlite3.connect(SESSION_DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO error_cache (error_key, reply, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(error_key) DO UPDATE SET reply = excluded.reply, created_at = excluded.created_at
+            """,
+            (error_key, reply, time.time()),
+        )
         conn.commit()
 
 
@@ -224,13 +266,59 @@ async def fetch_book_diagnostics(book_id: int) -> dict | None:
     return None
 
 
-async def _call_chat_completions(messages: list[dict], max_tokens: int = 512) -> str:
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_BRIEF_THINK_SYSTEM = (
+    "Think briefly and directly in 2-4 short sentences—focus only on the error/question "
+    "and the matching BookStore rule, then output the final answer immediately."
+)
+
+
+def strip_think_tags(text: str) -> str:
+    """Remove any <think>...</think> blocks so only the final answer reaches WhatsApp."""
+    return _THINK_TAG_RE.sub("", text or "").strip()
+
+
+_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Reuse a single persistent httpx.AsyncClient across Ollama/API requests."""
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+        _HTTP_CLIENT = httpx.AsyncClient(timeout=300.0)
+    return _HTTP_CLIENT
+
+
+def _extract_from_thinking(thinking: str, max_lines: int = 3) -> str:
+    """Fallback extractor when qwen3-vl spends num_predict inside message.thinking."""
+    if not thinking:
+        return ""
+    cleaned = strip_think_tags(thinking)
+    cleaned = re.sub(r"</?think>", "", cleaned, flags=re.IGNORECASE).strip()
+    # Prefer explicit Error:/Reason: lines if the model already drafted them
+    err_lines = re.findall(r"(?im)^(Error:\s*.+|Reason:\s*.+)$", cleaned)
+    if err_lines:
+        return "\n".join(err_lines[:max_lines]).strip()
+    # Otherwise take the last non-empty sentences cleanly
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", cleaned) if len(s.strip()) > 12]
+    if not sentences:
+        return ""
+    return "\n".join(sentences[-max_lines:]).strip()
+
+
+async def _call_chat_completions(
+    messages: list[dict],
+    max_tokens: int = 1024,
+    node_name: str = "default",
+) -> str:
     if not settings.qwen_api_key:
         raise RuntimeError("QWEN_API_KEY is not configured.")
 
+    # Prepend bounded-thinking instruction unless a system message already exists
+    if not any(m.get("role") == "system" for m in messages):
+        messages = [{"role": "system", "content": _BRIEF_THINK_SYSTEM}, *messages]
+
     base_url = settings.qwen_base_url.rstrip("/")
-    # Ollama's OpenAI-compatible /v1 endpoint ignores reasoning_effort for qwen3-vl;
-    # use native /api/chat with think=false so it skips <think> and replies fast in content.
     if "11434" in base_url:
         native_url = base_url.removesuffix("/v1") + "/api/chat"
         ollama_messages: list[dict] = []
@@ -253,22 +341,48 @@ async def _call_chat_completions(messages: list[dict], max_tokens: int = 512) ->
             else:
                 ollama_messages.append({"role": msg.get("role", "user"), "content": str(content)})
 
-        ollama_payload = {
-            "model": settings.qwen_model,
-            "messages": ollama_messages,
-            "stream": False,
-            "think": False,
-            "options": {"num_predict": max(max_tokens, 2048), "num_ctx": 8192},
-        }
-        async with httpx.AsyncClient(timeout=300.0) as client:
-            response = await client.post(native_url, json=ollama_payload)
+        async def _post_ollama(msgs: list[dict], num_predict: int, think: bool | None = None) -> tuple[str, dict, float]:
+            payload: dict = {
+                "model": settings.qwen_model,
+                "messages": msgs,
+                "stream": False,
+                "options": {"num_predict": num_predict, "num_ctx": 4096, "temperature": 0.2},
+            }
+            if think is not None:
+                payload["think"] = think
+            t0 = time.perf_counter()
+            client = _get_http_client()
+            response = await client.post(native_url, json=payload)
             if response.is_error:
                 logger.error("Ollama API error %s: %s", response.status_code, response.text)
             response.raise_for_status()
             data = response.json()
+            elapsed = time.perf_counter() - t0
+            msg_obj = data.get("message", {})
+            raw_content = strip_think_tags(msg_obj.get("content") or "")
+            thinking_chars = len(msg_obj.get("thinking") or "")
+            logger.info(
+                "[OLLAMA] node=%s elapsed=%.2fs done_reason=%s thinking_chars=%d content_chars=%d",
+                node_name,
+                elapsed,
+                data.get("done_reason"),
+                thinking_chars,
+                len(raw_content),
+            )
+            return raw_content, data, elapsed
 
-        content = (data.get("message", {}).get("content") or "").strip()
+        content, data, _ = await _post_ollama(ollama_messages, max_tokens)
         if not content:
+            thinking = data.get("message", {}).get("thinking") or ""
+            extracted = _extract_from_thinking(thinking, max_lines=3)
+            if extracted:
+                logger.info(
+                    "[OLLAMA] node=%s recovered final answer from thinking (%d chars -> %d chars)",
+                    node_name,
+                    len(thinking),
+                    len(extracted),
+                )
+                return extracted
             raise RuntimeError(
                 f"Ollama returned empty content (done_reason={data.get('done_reason')})"
             )
@@ -283,21 +397,31 @@ async def _call_chat_completions(messages: list[dict], max_tokens: int = 512) ->
         "model": settings.qwen_model,
         "messages": messages,
         "max_tokens": max_tokens,
+        "temperature": 0.2,
     }
 
+    t0 = time.perf_counter()
     async with httpx.AsyncClient(timeout=300.0) as client:
         response = await client.post(url, headers=headers, json=payload)
         if response.is_error:
             logger.error("Qwen API error %s: %s", response.status_code, response.text)
         response.raise_for_status()
         data = response.json()
+    elapsed = time.perf_counter() - t0
 
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError(f"Unexpected Qwen-VL response: {data}")
 
     message = choices[0].get("message", {})
-    content = (message.get("content") or "").strip()
+    content = strip_think_tags(message.get("content") or "")
+    logger.info(
+        "[OLLAMA] node=%s elapsed=%.2fs done_reason=%s thinking_chars=0 content_chars=%d",
+        node_name,
+        elapsed,
+        choices[0].get("finish_reason"),
+        len(content),
+    )
     if not content:
         raise RuntimeError(f"Qwen-VL returned empty content: {data}")
     return content

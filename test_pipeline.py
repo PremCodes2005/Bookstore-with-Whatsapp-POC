@@ -1,134 +1,118 @@
-"""Verification suite for SQLite-backed multi-turn WhatsApp BookStore assistant."""
+"""Verification suite for the LangGraph + SqliteSaver BookStore WhatsApp assistant."""
 
+import asyncio
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from fastapi.testclient import TestClient
-
-import main
-import qwen
-from config import settings
+import graph
 
 
-def _image_payload(msg_id: str, sender: str, media_id: str, sha256: str, caption: str = "") -> dict:
-    image = {"id": media_id, "mime_type": "image/jpeg", "sha256": sha256}
-    if caption:
-        image["caption"] = caption
-    return {
-        "object": "whatsapp_business_account",
-        "entry": [
-            {
-                "id": "waba-test",
-                "changes": [
-                    {
-                        "field": "messages",
-                        "value": {
-                            "messages": [
-                                {"id": msg_id, "from": sender, "type": "image", "image": image}
-                            ]
-                        },
-                    }
-                ],
-            }
-        ],
-    }
-
-
-def _text_payload(msg_id: str, sender: str, body: str) -> dict:
-    return {
-        "object": "whatsapp_business_account",
-        "entry": [
-            {
-                "id": "waba-test",
-                "changes": [
-                    {
-                        "field": "messages",
-                        "value": {
-                            "messages": [
-                                {"id": msg_id, "from": sender, "type": "text", "text": {"body": body}}
-                            ]
-                        },
-                    }
-                ],
-            }
-        ],
-    }
-
-
-class TestMultiTurnSQLiteFlow(unittest.TestCase):
+class TestLangGraphWorkflow(unittest.TestCase):
     def setUp(self) -> None:
-        main._PROCESSED_IDS.clear()
-        main._PROCESSED_SHA256.clear()
-        qwen.clear_session("917708612319")
-        qwen.clear_session("919999999999")
-        settings.whatsapp_app_secret = ""
-        settings.whatsapp_admin_allowlist = ""
-        self.client = TestClient(main.app)
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmpdir.name) / "test_sessions.db"
+        self.g = graph.build_graph(self.db_path)
 
-    def test_five_turn_continuity_and_isolation(self) -> None:
-        with (
-            patch.object(main, "download_media", new=AsyncMock(return_value=(b"img", "image/jpeg"))),
-            patch.object(
-                qwen,
-                "_call_chat_completions",
-                new=AsyncMock(
-                    side_effect=[
-                        # Turn 1 image: OCR + explanation
-                        "DELETE /api/books/1 -> active rental exists",
-                        "Deleting Book 1 failed because it is currently rented.\nPostgreSQL blocks deletion while active rentals exist.",
-                        # Turn 2 text follow-up
-                        "Wait for the borrower to return Book 1 and clear any pending rent.",
-                        # Turn 3 second image: OCR + explanation
-                        "Zoomed view: Rental #9 status ACTIVE for Book 1",
-                        "This is the same Book 1 issue showing active Rental 9.\nClear Rental 9 first before deleting Book 1.",
-                    ]
-                ),
-            ) as mock_llm,
-            patch.object(main, "send_text_message", new=AsyncMock(return_value={})) as mock_send,
-        ):
-            # Turn 1: First image
-            r1 = self.client.post("/webhook", json=_image_payload("m1", "917708612319", "med1", "sha-1"))
-            self.assertEqual(r1.status_code, 200)
-            reply1 = mock_send.await_args_list[0].args[1]
-            self.assertLessEqual(len(reply1.splitlines()), 4)
-            self.assertIsNotNone(qwen.get_session("917708612319"))
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
 
-            # Turn 2: Follow-up text
-            r2 = self.client.post(
-                "/webhook", json=_text_payload("t1", "917708612319", "so what do I have to wait for?")
+    def test_full_multiturn_isolation_close_and_restart(self) -> None:
+        s1_thread = graph.make_thread_id("917708612319")
+        s2_thread = graph.make_thread_id("919999999999")
+        self.assertNotEqual(s1_thread, s2_thread)
+
+        with patch.object(
+            graph,
+            "_call_chat_completions",
+            new=AsyncMock(
+                side_effect=[
+                    "Error: Book 1 cannot be deleted.\nReason: Active rental exists in PostgreSQL.",
+                    "You need to wait for the borrower to return Book 1 and clear any pending rent.",
+                ]
+            ),
+        ) as mock_llm:
+            # 0. Greeting fast-path -> instant reply, zero LLM calls
+            r0 = asyncio.run(
+                self.g.ainvoke(
+                    {
+                        "thread_id": s1_thread,
+                        "sender_id": "917708612319",
+                        "message_type": "text",
+                        "incoming_text": "hey!",
+                    },
+                    config={"configurable": {"thread_id": s1_thread}},
+                )
             )
-            self.assertEqual(r2.status_code, 200)
-            reply2 = mock_send.await_args_list[1].args[1]
-            self.assertLessEqual(len(reply2.splitlines()), 4)
-            self.assertIn("active rental exists", mock_llm.await_args_list[2].args[0][0]["content"])
+            self.assertEqual(mock_llm.await_count, 0)
+            self.assertIn("send a photo", r0["reply"].lower())
 
-            # Turn 3: Second image (follow-up screen) receives previous context
-            r3 = self.client.post("/webhook", json=_image_payload("m2", "917708612319", "med2", "sha-2"))
-            self.assertEqual(r3.status_code, 200)
-            reply3 = mock_send.await_args_list[2].args[1]
-            self.assertLessEqual(len(reply3.splitlines()), 4)
-            self.assertIn("PREVIOUS ERROR CONTEXT", mock_llm.await_args_list[4].args[0][0]["content"])
+            # 1. First image -> What + Why in <= 4 lines, thread_id persisted
+            r1 = asyncio.run(
+                self.g.ainvoke(
+                    {
+                        "thread_id": s1_thread,
+                        "sender_id": "917708612319",
+                        "message_type": "image",
+                        "incoming_text": None,
+                        "image_bytes_or_path": "data:image/jpeg;base64,AAAA",
+                        "mime_type": "image/jpeg",
+                    },
+                    config={"configurable": {"thread_id": s1_thread}},
+                )
+            )
+            self.assertLessEqual(len(r1["reply"].splitlines()), 4)
+            self.assertIn("active rental", r1["reply"].lower())
 
-            # Turn 4: Second sender is completely isolated
-            r4 = self.client.post("/webhook", json=_text_payload("t2", "919999999999", "What happened?"))
-            self.assertEqual(r4.status_code, 200)
-            reply4 = mock_send.await_args_list[3].args[1]
-            self.assertIn("send a photo", reply4.lower())
-            self.assertNotIn("Book 1", reply4)
+            # 2. Restart check: rebuild graph from the same SQLite file
+            restarted_graph = graph.build_graph(self.db_path)
+            r2 = asyncio.run(
+                restarted_graph.ainvoke(
+                    {
+                        "thread_id": s1_thread,
+                        "sender_id": "917708612319",
+                        "message_type": "text",
+                        "incoming_text": "what do I have to wait for?",
+                    },
+                    config={"configurable": {"thread_id": s1_thread}},
+                )
+            )
+            self.assertIn("return book 1", r2["reply"].lower())
+            self.assertLessEqual(len(r2["reply"].splitlines()), 4)
 
-            # Turn 5: Sender 1 sends closing message -> skips LLM, clears active context
-            llm_calls_before_close = mock_llm.await_count
-            r5 = self.client.post("/webhook", json=_text_payload("t3", "917708612319", "ok thank you!"))
-            self.assertEqual(r5.status_code, 200)
-            self.assertEqual(mock_llm.await_count, llm_calls_before_close)
-            self.assertIn("welcome", mock_send.await_args_list[4].args[1].lower())
-            self.assertIsNone(qwen.get_session("917708612319"))
+            # 3. Second sender is completely isolated (no LLM call, prompts for photo)
+            calls_before_s2 = mock_llm.await_count
+            r3 = asyncio.run(
+                restarted_graph.ainvoke(
+                    {
+                        "thread_id": s2_thread,
+                        "sender_id": "919999999999",
+                        "message_type": "text",
+                        "incoming_text": "What happened?",
+                    },
+                    config={"configurable": {"thread_id": s2_thread}},
+                )
+            )
+            self.assertEqual(mock_llm.await_count, calls_before_s2)
+            self.assertIn("send a photo", r3["reply"].lower())
 
-            # Turn 6: Subsequent text after closing does not leak closed error
-            r6 = self.client.post("/webhook", json=_text_payload("t4", "917708612319", "What happened?"))
-            self.assertEqual(r6.status_code, 200)
-            self.assertIn("send a photo", mock_send.await_args_list[5].args[1].lower())
-            self.assertNotIn("Book 1", mock_send.await_args_list[5].args[1])
+            # 4. Closing message hits close_node, skips LLM, clears active_error_context
+            calls_before_close = mock_llm.await_count
+            r4 = asyncio.run(
+                restarted_graph.ainvoke(
+                    {
+                        "thread_id": s1_thread,
+                        "sender_id": "917708612319",
+                        "message_type": "text",
+                        "incoming_text": "ok thank you",
+                    },
+                    config={"configurable": {"thread_id": s1_thread}},
+                )
+            )
+            self.assertEqual(mock_llm.await_count, calls_before_close)
+            self.assertIsNone(r4["active_error_context"])
+            self.assertTrue(r4["is_closed"])
 
 
 if __name__ == "__main__":
