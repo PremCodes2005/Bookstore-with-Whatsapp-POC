@@ -15,6 +15,7 @@ import time
 from typing import Any, Awaitable, Callable, Literal, TypedDict
 
 from config import settings
+from issue_client import investigate_issue, log_support_issue, search_books
 from qwen import (
     _call_chat_completions,
     enforce_short_reply,
@@ -243,7 +244,7 @@ def router_node(state: GraphState) -> dict:
     elif has_context and not is_closed:
         route = "followup_chat_node"
     else:
-        route = "prompt_for_image_node"
+        route = "followup_chat_node"
 
     logger.info(
         "[GRAPH] thread_id=%s sender=%s route=%s has_context=%s closed=%s",
@@ -339,11 +340,42 @@ async def image_analysis_node(state: GraphState) -> dict:
             save_cached_error_reply(error_key, reply)
     book_id = extract_book_id(f"{caption}\n{reply}")
     diagnostics = await fetch_book_diagnostics(book_id) if book_id is not None else None
+    matched_books = await search_books(caption or reply, limit=5) if book_id is None else []
+
+    # Run read-only DB + codebase investigation and log the triaged ticket to the dashboard
+    combined_text = f"{caption}\n{reply}"
+    investigation = await investigate_issue(
+        combined_text,
+        book_id=book_id,
+    )
+    likely_category = (investigation or {}).get("likelyCategory") or "NON_CLARIFICATION"
+    root_summary = (investigation or {}).get("rootCauseSummary") or reply.replace("\n", " ")
+    evidence_list = (investigation or {}).get("evidence") or []
+    snapshot = "\n".join(evidence_list) if evidence_list else (json.dumps(diagnostics) if diagnostics else None)
+
+    title_line = reply.splitlines()[0].replace("Error:", "").strip() if reply else "WhatsApp Error Report"
+    await log_support_issue(
+        reporter_id=state.get("sender_id") or "whatsapp-user",
+        title=(title_line or "WhatsApp Error Report")[:200],
+        category=likely_category,
+        overall_summary=root_summary[:600],
+        source="WHATSAPP",
+        related_entity_type="BOOK" if book_id is not None else None,
+        related_entity_id=str(book_id) if book_id is not None else None,
+        diagnostic_snapshot=snapshot,
+    )
+    if likely_category == "ESCALATION":
+        reply = enforce_short_reply(
+            f"{reply}\nLogged to Issues Dashboard as Escalation for backend review.",
+            max_lines=5,
+        )
 
     active_ctx = {
         "extracted_text": reply,
         "book_id": book_id,
         "diagnostics": diagnostics,
+        "matched_books": matched_books,
+        "investigation": investigation,
         "matched_rule": rules[:300],
     }
     user_label = caption or "[Sent error screenshot]"
@@ -358,7 +390,7 @@ async def image_analysis_node(state: GraphState) -> dict:
 
 
 async def followup_chat_node(state: GraphState) -> dict:
-    """Answer follow-up text questions naturally using checkpointed error context + history."""
+    """Answer any BookStore text query or follow-up using live catalogue data, diagnostics, and docs."""
     question = (state.get("incoming_text") or "").strip()
     ctx = state.get("active_error_context") or {}
     rules = retrieve_relevant_rules(f"{question} {ctx.get('extracted_text', '')}")
@@ -366,12 +398,28 @@ async def followup_chat_node(state: GraphState) -> dict:
         f"{m['role']}: {m['content']}" for m in (state.get("messages") or [])[-6:]
     )
 
+    book_id = extract_book_id(question) or ctx.get("book_id")
+    diagnostics = await fetch_book_diagnostics(book_id) if book_id is not None else ctx.get("diagnostics")
+    live_books = await search_books(question, limit=8)
+    books_summary = (
+        "; ".join(
+            f"ID {b.get('id')}: \"{b.get('title')}\" by {b.get('author')} "
+            f"(qty={b.get('quantity')}, price=₹{b.get('price')}, isbn={b.get('isbn')})"
+            for b in live_books
+        )
+        if live_books
+        else "No matching books found in the live BookStore catalogue."
+    )
+
     prompt = (
-        "You are a friendly, conversational support chatbot helping a BookStore admin on WhatsApp.\n"
-        "Answer ONLY what the user just asked in 2 to 4 short lines MAX. Plain text only.\n"
-        "Do NOT repeat the full original Error/Reason template, do NOT dump jargon, bullets, markdown, or secrets.\n\n"
-        f"Active error context: {ctx.get('extracted_text', '')}\n"
-        f"Live diagnostics: {ctx.get('diagnostics') or 'None'}\n"
+        "You are a concise, factual BookStore assistant on WhatsApp.\n"
+        "Answer ONLY what the user asked in 2 to 4 short, crisp lines MAX. Plain text only.\n"
+        "Ground every fact strictly in the Live BookStore catalogue, Live diagnostics, and BookStore rules below.\n"
+        "If a book is not in the live catalogue, say it is NOT in the catalogue. NEVER guess or claim active rentals unless diagnostics confirm it.\n"
+        "Do NOT repeat templates, bullets, markdown, internal reasoning, or secrets.\n\n"
+        f"Live BookStore catalogue matches: {books_summary}\n"
+        f"Live diagnostics: {diagnostics or 'None'}\n"
+        f"Active error context: {ctx.get('extracted_text') or 'None'}\n"
         f"BookStore rules:\n{rules}\n"
         f"Recent chat:\n{history_text}\n\n"
         f"User question: {question}"
@@ -382,6 +430,39 @@ async def followup_chat_node(state: GraphState) -> dict:
         node_name="followup_chat_node",
     )
     reply = enforce_short_reply(raw_reply, max_lines=4)
+
+    # Log escalations, clarifications, and follow-up issue updates to the BookStore Issues API (Swagger: POST /api/admin/issues)
+    q_lower = question.lower()
+    should_log = any(
+        kw in q_lower
+        for kw in (
+            "escalat", "clarif", "follow up", "followup", "follow-up",
+            "issue", "error", "bug", "ticket", "report", "delete", "cannot", "can't", "failed",
+        )
+    )
+    if should_log:
+        investigation = await investigate_issue(
+            f"{question}\n{reply}",
+            book_id=book_id,
+        )
+        category = (investigation or {}).get("likelyCategory") or (
+            "ESCALATION" if "escalat" in q_lower else "CLARIFICATION"
+        )
+        if "escalat" in q_lower:
+            category = "ESCALATION"
+        summary = (investigation or {}).get("rootCauseSummary") or reply.replace("\n", " ")
+        evidence = (investigation or {}).get("evidence") or []
+        await log_support_issue(
+            reporter_id=state.get("sender_id") or "whatsapp-user",
+            title=question[:200],
+            category=category,
+            overall_summary=summary[:600],
+            source="WHATSAPP",
+            related_entity_type="BOOK" if book_id is not None else None,
+            related_entity_id=str(book_id) if book_id is not None else None,
+            diagnostic_snapshot="\n".join(evidence) if evidence else None,
+        )
+
     return {
         "reply": reply,
         "messages": _append_turns(state.get("messages"), question, reply),
