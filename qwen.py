@@ -251,10 +251,13 @@ def extract_book_id(text: str) -> int | None:
 
 async def fetch_book_diagnostics(book_id: int) -> dict | None:
     """Optional read-only diagnostic lookup against BookStore Spring Boot API."""
-    if not settings.bookstore_api_base_url or not settings.bookstore_admin_jwt:
+    token = (settings.bookstore_admin_jwt or "").strip().strip('"').strip("'")
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    if not settings.bookstore_api_base_url or not token:
         return None
     url = f"{settings.bookstore_api_base_url.rstrip('/')}/api/admin/diagnostics/books/{book_id}"
-    headers = {"Authorization": f"Bearer {settings.bookstore_admin_jwt}"}
+    headers = {"Authorization": f"Bearer {token}"}
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(url, headers=headers)

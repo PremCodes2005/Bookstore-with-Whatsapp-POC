@@ -69,6 +69,7 @@ async def _process_image_message(
     media_id: str,
     caption: str | None,
     payload_sha256: str | None = None,
+    message_id: str | None = None,
 ) -> None:
     """Download image, dedup by persistent SHA-256 cache, invoke LangGraph, and reply."""
     norm_sender = normalize_sender(sender)
@@ -98,6 +99,7 @@ async def _process_image_message(
             {
                 "thread_id": thread_id,
                 "sender_id": norm_sender,
+                "message_id": message_id,
                 "message_type": "image",
                 "incoming_text": caption,
                 "image_bytes_or_path": data_uri,
@@ -117,7 +119,7 @@ async def _process_image_message(
         )
 
 
-async def _process_text_message(sender: str, text: str) -> None:
+async def _process_text_message(sender: str, text: str, message_id: str | None = None) -> None:
     """Invoke LangGraph for follow-up questions, closing messages, or no-context prompts."""
     norm_sender = normalize_sender(sender)
     thread_id = make_thread_id(norm_sender)
@@ -126,6 +128,7 @@ async def _process_text_message(sender: str, text: str) -> None:
             {
                 "thread_id": thread_id,
                 "sender_id": norm_sender,
+                "message_id": message_id,
                 "message_type": "text",
                 "incoming_text": text,
                 "image_bytes_or_path": None,
@@ -193,11 +196,11 @@ async def receive_webhook(request: Request, background_tasks: BackgroundTasks) -
                     sha256_hash = image_info.get("sha256")
                     if media_id:
                         background_tasks.add_task(
-                            _process_image_message, sender, media_id, caption, sha256_hash
+                            _process_image_message, sender, media_id, caption, sha256_hash, msg_id
                         )
                 elif msg_type == "text":
                     body = message.get("text", {}).get("body", "").strip()
                     if body:
-                        background_tasks.add_task(_process_text_message, sender, body)
+                        background_tasks.add_task(_process_text_message, sender, body, msg_id)
 
     return {"status": "ok"}

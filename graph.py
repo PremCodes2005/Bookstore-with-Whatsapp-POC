@@ -15,7 +15,13 @@ import time
 from typing import Any, Awaitable, Callable, Literal, TypedDict
 
 from config import settings
-from issue_client import investigate_issue, log_support_issue, search_books
+from issue_client import (
+    get_support_issue,
+    investigate_issue,
+    log_support_issue,
+    search_books,
+    update_support_issue,
+)
 from qwen import (
     _call_chat_completions,
     enforce_short_reply,
@@ -60,6 +66,7 @@ def is_greeting(text: str | None) -> bool:
 class GraphState(TypedDict, total=False):
     thread_id: str
     sender_id: str
+    message_id: str | None
     message_type: Literal["image", "text"]
     incoming_text: str | None
     image_bytes_or_path: str | None
@@ -87,6 +94,81 @@ class PureSqliteCheckpointer:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS issue_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    thread_id TEXT NOT NULL,
+                    sender_id TEXT NOT NULL,
+                    issue_id INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    topic_key TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def link_issue(
+        self,
+        thread_id: str,
+        sender_id: str,
+        issue_id: int,
+        category: str,
+        title: str,
+        topic_key: str = "",
+        status: str = "OPEN",
+    ) -> None:
+        now = time.time()
+        with self._lock, closing(sqlite3.connect(self.db_path, check_same_thread=False)) as conn:
+            conn.execute(
+                """
+                INSERT INTO issue_links (thread_id, sender_id, issue_id, category, title, topic_key, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (thread_id, sender_id, issue_id, category, title[:200], topic_key[:120], status, now, now),
+            )
+            conn.commit()
+
+    def get_latest_issue_for_thread(self, thread_id: str) -> dict[str, Any] | None:
+        with self._lock, closing(sqlite3.connect(self.db_path, check_same_thread=False)) as conn:
+            row = conn.execute(
+                """
+                SELECT issue_id, category, title, topic_key, status, updated_at
+                FROM issue_links
+                WHERE thread_id = ?
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 1
+                """,
+                (thread_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "issue_id": row[0],
+                "category": row[1],
+                "title": row[2],
+                "topic_key": row[3],
+                "status": row[4],
+                "updated_at": row[5],
+            }
+
+    def update_issue_link_status(self, issue_id: int, status: str, category: str | None = None) -> None:
+        now = time.time()
+        with self._lock, closing(sqlite3.connect(self.db_path, check_same_thread=False)) as conn:
+            if category:
+                conn.execute(
+                    "UPDATE issue_links SET status = ?, category = ?, updated_at = ? WHERE issue_id = ?",
+                    (status, category, now, issue_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE issue_links SET status = ?, updated_at = ? WHERE issue_id = ?",
+                    (status, now, issue_id),
+                )
             conn.commit()
 
     def load(self, thread_id: str) -> dict[str, Any]:
@@ -354,7 +436,7 @@ async def image_analysis_node(state: GraphState) -> dict:
     snapshot = "\n".join(evidence_list) if evidence_list else (json.dumps(diagnostics) if diagnostics else None)
 
     title_line = reply.splitlines()[0].replace("Error:", "").strip() if reply else "WhatsApp Error Report"
-    await log_support_issue(
+    created_issue = await log_support_issue(
         reporter_id=state.get("sender_id") or "whatsapp-user",
         title=(title_line or "WhatsApp Error Report")[:200],
         category=likely_category,
@@ -363,7 +445,20 @@ async def image_analysis_node(state: GraphState) -> dict:
         related_entity_type="BOOK" if book_id is not None else None,
         related_entity_id=str(book_id) if book_id is not None else None,
         diagnostic_snapshot=snapshot,
+        external_message_id=state.get("message_id"),
+        session_id=state.get("thread_id"),
     )
+    linked_issue_id = (created_issue or {}).get("id")
+    if linked_issue_id is not None and state.get("thread_id"):
+        bookstore_graph._checkpointer.link_issue(
+            thread_id=state["thread_id"],
+            sender_id=state.get("sender_id") or "whatsapp-user",
+            issue_id=int(linked_issue_id),
+            category=likely_category,
+            title=title_line or "WhatsApp Error Report",
+            topic_key=normalize_error_key(reply),
+            status=(created_issue or {}).get("status") or "OPEN",
+        )
     if likely_category == "ESCALATION":
         reply = enforce_short_reply(
             f"{reply}\nLogged to Issues Dashboard as Escalation for backend review.",
@@ -373,6 +468,8 @@ async def image_analysis_node(state: GraphState) -> dict:
     active_ctx = {
         "extracted_text": reply,
         "book_id": book_id,
+        "issue_id": linked_issue_id,
+        "issue_category": likely_category,
         "diagnostics": diagnostics,
         "matched_books": matched_books,
         "investigation": investigation,
@@ -411,14 +508,40 @@ async def followup_chat_node(state: GraphState) -> dict:
         else "No matching books found in the live BookStore catalogue."
     )
 
+    thread_id = state.get("thread_id") or ""
+    active_issue_id = ctx.get("issue_id")
+    if not active_issue_id and thread_id:
+        latest = bookstore_graph._checkpointer.get_latest_issue_for_thread(thread_id)
+        if latest:
+            active_issue_id = latest["issue_id"]
+
+    q_lower = question.lower()
+    live_issue = None
+    if active_issue_id and any(kw in q_lower for kw in ("fixed", "resolved", "status", "update")):
+        live_issue = await get_support_issue(int(active_issue_id))
+        if live_issue and live_issue.get("status"):
+            bookstore_graph._checkpointer.update_issue_link_status(
+                int(active_issue_id),
+                live_issue["status"],
+                live_issue.get("category"),
+            )
+
+    issue_status_line = (
+        f"Issue #{live_issue.get('id')} status={live_issue.get('status')}, category={live_issue.get('category')}"
+        if live_issue
+        else ("No live issue status fetched." if not active_issue_id else f"Active issue ID: #{active_issue_id}")
+    )
+
     prompt = (
         "You are a concise, factual BookStore assistant on WhatsApp.\n"
         "Answer ONLY what the user asked in 2 to 4 short, crisp lines MAX. Plain text only.\n"
-        "Ground every fact strictly in the Live BookStore catalogue, Live diagnostics, and BookStore rules below.\n"
+        "Ground every fact strictly in the Live BookStore catalogue, Live diagnostics, Issue status, and BookStore rules below.\n"
         "If a book is not in the live catalogue, say it is NOT in the catalogue. NEVER guess or claim active rentals unless diagnostics confirm it.\n"
+        "Never claim an issue is resolved unless Issue status explicitly says RESOLVED.\n"
         "Do NOT repeat templates, bullets, markdown, internal reasoning, or secrets.\n\n"
         f"Live BookStore catalogue matches: {books_summary}\n"
         f"Live diagnostics: {diagnostics or 'None'}\n"
+        f"Issue status: {issue_status_line}\n"
         f"Active error context: {ctx.get('extracted_text') or 'None'}\n"
         f"BookStore rules:\n{rules}\n"
         f"Recent chat:\n{history_text}\n\n"
@@ -431,16 +554,42 @@ async def followup_chat_node(state: GraphState) -> dict:
     )
     reply = enforce_short_reply(raw_reply, max_lines=4)
 
-    # Log escalations, clarifications, and follow-up issue updates to the BookStore Issues API (Swagger: POST /api/admin/issues)
-    q_lower = question.lower()
-    should_log = any(
+    # Decide whether to update the active issue (follow-up) or create a new issue (unrelated report / first message)
+    is_new_topic = any(
+        kw in q_lower for kw in ("now i am getting", "another error", "new issue", "different error", "while updating", "while adding", "while renting")
+    )
+    is_followup_on_active = bool(active_issue_id) and not is_new_topic
+    should_log_new = (not is_followup_on_active) and any(
         kw in q_lower
         for kw in (
             "escalat", "clarif", "follow up", "followup", "follow-up",
-            "issue", "error", "bug", "ticket", "report", "delete", "cannot", "can't", "failed",
+            "issue", "error", "bug", "ticket", "report", "delete", "update", "cannot", "can't", "failed", "how do i", "how can i", "why",
         )
     )
-    if should_log:
+    logger.info(
+        "[TRIAGE] thread_id=%s active_issue_id=%s is_followup=%s should_log_new=%s",
+        thread_id,
+        active_issue_id,
+        is_followup_on_active,
+        should_log_new,
+    )
+
+    if is_followup_on_active and any(
+        kw in q_lower for kw in ("escalat", "follow up", "followup", "follow-up", "still", "update", "why", "happening")
+    ):
+        updated_category = "ESCALATION" if "escalat" in q_lower else None
+        updated = await update_support_issue(
+            int(active_issue_id),
+            overall_summary=f"Follow-up: {question} | Reply: {reply}",
+            category=updated_category,
+        )
+        if updated and updated.get("status"):
+            bookstore_graph._checkpointer.update_issue_link_status(
+                int(active_issue_id),
+                updated["status"],
+                updated.get("category"),
+            )
+    elif should_log_new:
         investigation = await investigate_issue(
             f"{question}\n{reply}",
             book_id=book_id,
@@ -450,9 +599,11 @@ async def followup_chat_node(state: GraphState) -> dict:
         )
         if "escalat" in q_lower:
             category = "ESCALATION"
+        elif any(kw in q_lower for kw in ("how do i", "how can i", "what is")):
+            category = "CLARIFICATION"
         summary = (investigation or {}).get("rootCauseSummary") or reply.replace("\n", " ")
         evidence = (investigation or {}).get("evidence") or []
-        await log_support_issue(
+        created = await log_support_issue(
             reporter_id=state.get("sender_id") or "whatsapp-user",
             title=question[:200],
             category=category,
@@ -461,10 +612,24 @@ async def followup_chat_node(state: GraphState) -> dict:
             related_entity_type="BOOK" if book_id is not None else None,
             related_entity_id=str(book_id) if book_id is not None else None,
             diagnostic_snapshot="\n".join(evidence) if evidence else None,
+            external_message_id=state.get("message_id"),
+            session_id=thread_id or None,
         )
+        if created and created.get("id") and thread_id:
+            bookstore_graph._checkpointer.link_issue(
+                thread_id=thread_id,
+                sender_id=state.get("sender_id") or "whatsapp-user",
+                issue_id=int(created["id"]),
+                category=category,
+                title=question[:200],
+                topic_key=normalize_error_key(question),
+                status=created.get("status") or "OPEN",
+            )
+            ctx = {**ctx, "issue_id": int(created["id"]), "issue_category": category}
 
     return {
         "reply": reply,
+        "active_error_context": ctx or None,
         "messages": _append_turns(state.get("messages"), question, reply),
     }
 

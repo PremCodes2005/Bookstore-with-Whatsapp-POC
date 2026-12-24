@@ -13,7 +13,9 @@ logger = logging.getLogger(__name__)
 
 
 def _auth_headers() -> dict[str, str]:
-    token = getattr(settings, "bookstore_admin_jwt", "") or ""
+    token = (getattr(settings, "bookstore_admin_jwt", "") or "").strip().strip('"').strip("'")
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
     if not token:
         return {"Content-Type": "application/json"}
     return {
@@ -113,8 +115,10 @@ async def log_support_issue(
     related_entity_type: str | None = None,
     related_entity_id: str | None = None,
     diagnostic_snapshot: str | None = None,
+    external_message_id: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Call POST /api/admin/issues to persist a triaged issue in PostgreSQL."""
+    """Call POST /api/admin/issues to persist a triaged issue in PostgreSQL (idempotent by externalMessageId)."""
     url = f"{_base_url()}/api/admin/issues"
     payload = {
         "source": source,
@@ -128,13 +132,67 @@ async def log_support_issue(
         "relatedEntityType": related_entity_type,
         "relatedEntityId": related_entity_id,
         "diagnosticSnapshot": diagnostic_snapshot,
+        "externalMessageId": external_message_id[:160] if external_message_id else None,
+        "sessionId": session_id[:120] if session_id else None,
     }
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(url, json=payload, headers=_auth_headers())
-            if resp.status_code in (200, 201):
-                return resp.json()
-            logger.warning("Log support issue returned %s: %s", resp.status_code, resp.text[:200])
-    except Exception as exc:
-        logger.warning("Log support issue failed: %s", exc)
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(url, json=payload, headers=_auth_headers())
+                if resp.status_code in (200, 201):
+                    return resp.json()
+                logger.warning("Log support issue returned %s: %s", resp.status_code, resp.text[:200])
+                if resp.status_code < 500:
+                    return None
+        except Exception as exc:
+            logger.warning("Log support issue attempt %d failed: %s", attempt + 1, exc)
+    return None
+
+
+async def get_support_issue(issue_id: int) -> dict[str, Any] | None:
+    """Call GET /api/admin/issues/{id} to inspect the live status of an existing issue."""
+    url = f"{_base_url()}/api/admin/issues/{issue_id}"
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(url, headers=_auth_headers())
+                if resp.status_code == 200:
+                    return resp.json()
+                logger.warning("Get support issue %s returned %s", issue_id, resp.status_code)
+                if resp.status_code < 500:
+                    return None
+        except Exception as exc:
+            logger.warning("Get support issue %s attempt %d failed: %s", issue_id, attempt + 1, exc)
+    return None
+
+
+async def update_support_issue(
+    issue_id: int,
+    *,
+    overall_summary: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+) -> dict[str, Any] | None:
+    """Call PATCH /api/admin/issues/{id} to append follow-up context or update category/status."""
+    url = f"{_base_url()}/api/admin/issues/{issue_id}"
+    payload: dict[str, Any] = {}
+    if overall_summary:
+        payload["overallSummary"] = overall_summary[:600]
+    if category:
+        payload["category"] = category
+    if status:
+        payload["status"] = status
+    if not payload:
+        return None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.patch(url, json=payload, headers=_auth_headers())
+                if resp.status_code == 200:
+                    return resp.json()
+                logger.warning("Update support issue %s returned %s: %s", issue_id, resp.status_code, resp.text[:200])
+                if resp.status_code < 500:
+                    return None
+        except Exception as exc:
+            logger.warning("Update support issue %s attempt %d failed: %s", issue_id, attempt + 1, exc)
     return None
